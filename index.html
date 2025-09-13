@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Marvel Farm and Raw Foods Stuff's!</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="manifest" href="manifest.json">
+    <script>
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('/service-worker.js')
+                    .then(registration => {
+                        console.log('Service Worker registered! Scope:', registration.scope);
+                    })
+                    .catch(err => {
+                        console.log('Service Worker registration failed:', err);
+                    });
+            });
+        }
+    </script>
+    <script type="module">
+        // Firebase SDKs
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signInAnonymously, onAuthStateChanged, signOut, sendPasswordResetEmail, GoogleAuthProvider, FacebookAuthProvider, signInWithPopup } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, getDoc, collection, setLogLevel, addDoc, query, orderBy, getDocs, updateDoc, deleteDoc, where } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // Message Box UI logic
+        const messageBox = document.getElementById('message-box');
+        const messageText = document.getElementById('message-text');
+        let timeoutId;
+        window.showMessageBox = function(message) {
+            clearTimeout(timeoutId);
+            messageText.textContent = message;
+            messageBox.classList.add('show');
+            timeoutId = setTimeout(() => {
+                hideMessageBox();
+            }, 3000);
+        }
+        window.hideMessageBox = function() {
+            messageBox.classList.remove('show');
+        }
+
+        // Modal UI logic
+        const cartModal = document.getElementById('cart-modal');
+        const contactModal = document.getElementById('contact-modal');
+        const trackingModal = document.getElementById('tracking-modal');
+        const paymentModal = document.getElementById('payment-modal');
+        const authModal = document.getElementById('auth-modal');
+        const forgotPasswordModal = document.getElementById('forgot-password-modal');
+        window.showModal = function(modal) { modal.classList.remove('hidden'); }
+        window.hideModal = function(modal) { modal.classList.add('hidden'); }
+
+        // Function to copy text to clipboard
+        async function copyToClipboard(text) {
+            try {
+                await navigator.clipboard.writeText(text);
+                showMessageBox('User ID copied to clipboard!');
+            } catch (err) {
+                // Fallback for browsers that don't support navigator.clipboard
+                const textarea = document.createElement('textarea');
+                textarea.value = text;
+                document.body.appendChild(textarea);
+                textarea.select();
+                document.execCommand('copy');
+                document.body.removeChild(textarea);
+                showMessageBox('User ID copied to clipboard!');
+            }
+        }
+
+        let db, auth;
+        let userId = null;
+        let cartUnsubscribe;
+        let ordersUnsubscribe;
+        let reviewsUnsubscribe;
+
+        // Initialize Firebase and Authentication
+        const app = initializeApp(firebaseConfig);
+        db = getFirestore(app);
+        auth = getAuth(app);
+        
+        setLogLevel('debug'); // Enable debug logging for Firestore
+
+        // Generate a random tracking number
+        const generateTrackingNumber = () => {
+            const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+            let result = '';
+            for (let i = 0; i < 6; i++) {
+                result += characters.charAt(Math.floor(Math.random() * characters.length));
+            }
+            return result;
+        };
+
+        // Handle initial authentication state and set up listener
+        onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                userId = user.uid;
+                document.getElementById('auth-status').textContent = 'Signed in';
+                document.getElementById('auth-button').textContent = 'Sign Out';
+                document.getElementById('auth-button').onclick = () => signOut(auth);
+                document.getElementById('user-id-display').textContent = `Your ID: ${userId}`;
+                document.getElementById('copy-id-button').onclick = () => copyToClipboard(userId);
+                
+                // Subscribe to the current user's cart, orders, and reviews
+                setupCartListener();
+                setupOrdersListener();
+                setupReviewsListener();
+            } else {
+                userId = null;
+                document.getElementById('auth-status').textContent = 'Not signed in';
+                document.getElementById('auth-button').textContent = 'Sign In';
+                document.getElementById('auth-button').onclick = () => showModal(authModal);
+                document.getElementById('user-id-display').textContent = '';
+                document.getElementById('copy-id-button').onclick = null;
+                
+                // Clear the cart display if no user is signed in
+                document.getElementById('cart-items').innerHTML = '<p class="text-gray-500 text-center">Your cart is empty.</p>';
+                if (cartUnsubscribe) {
+                    cartUnsubscribe();
+                }
+                if (ordersUnsubscribe) {
+                    ordersUnsubscribe();
+                }
+                if (reviewsUnsubscribe) {
+                    reviewsUnsubscribe();
+                }
+            }
+            
+            // Show or hide review forms based on auth status
+            document.querySelectorAll('.review-form-container').forEach(container => {
+                if (user) {
+                    container.classList.remove('hidden');
+                } else {
+                    container.classList.add('hidden');
+                }
+            });
+        });
+
+        // Try to sign in with the custom token on initial load
+        if (initialAuthToken) {
+            signInWithCustomToken(auth, initialAuthToken)
+                .catch(error => {
+                    console.error('Initial token sign-in failed. Signing in anonymously...', error);
+                    signInAnonymously(auth).catch(anonError => {
+                        console.error('Anonymous sign-in failed:', anonError);
+                    });
+                });
+        } else {
+            signInAnonymously(auth).catch(anonError => {
+                console.error('Anonymous sign-in failed:', anonError);
+            });
+        }
+        
+        // Handle Sign-up
+        window.handleSignUp = async function() {
+            const email = document.getElementById('signup-email').value;
+            const password = document.getElementById('signup-password').value;
+            const confirmPassword = document.getElementById('signup-confirm-password').value;
+            
+            if (password !== confirmPassword) {
+                showMessageBox('Passwords do not match.');
+                return;
+            }
+
+            try {
+                await createUserWithEmailAndPassword(auth, email, password);
+                showMessageBox('Account created successfully! You are now signed in.');
+                hideModal(authModal);
+            } catch (error) {
+                console.error('Sign-up Error:', error);
+                showMessageBox(`Sign-up failed: ${error.message}`);
+            }
+        }
+
+        // Handle Sign-in
+        window.handleSignIn = async function() {
+            const email = document.getElementById('signin-email').value;
+            const password = document.getElementById('signin-password').value;
+
+            try {
+                await signInWithEmailAndPassword(auth, email, password);
+                showMessageBox('Signed in successfully!');
+                hideModal(authModal);
+            } catch (error) {
+                console.error('Sign-in Error:', error);
+                showMessageBox(`Sign-in failed: ${error.message}`);
+            }
+        }
+
+        // Handle Forgot Password
+        window.handleForgotPassword = async function() {
+            const email = document.getElementById('forgot-email').value;
+            if (!email) {
+                showMessageBox('Please enter your email address.');
+                return;
+            }
+
+            try {
+                await sendPasswordResetEmail(auth, email);
+                showMessageBox('Password reset email sent. Check your inbox!');
+                hideModal(forgotPasswordModal);
+            } catch (error) {
+                console.error('Forgot Password Error:', error);
+                showMessageBox(`Error sending password reset email: ${error.message}`);
+            }
+        }
+
+        // Handle Google Sign-in
+        window.signInWithGoogle = async function() {
+            const provider = new GoogleAuthProvider();
+            try {
+                await signInWithPopup(auth, provider);
+                showMessageBox('Signed in with Google successfully!');
+                hideModal(authModal);
+            } catch (error) {
+                console.error('Google Sign-in Error:', error);
+                showMessageBox(`Google sign-in failed: ${error.message}`);
+            }
+        }
+
+        // Handle Facebook Sign-in
+        window.signInWithFacebook = async function() {
+            const provider = new FacebookAuthProvider();
+            try {
+                await signInWithPopup(auth, provider);
+                showMessageBox('Signed in with Facebook successfully!');
+                hideModal(authModal);
+            } catch (error) {
+                console.error('Facebook Sign-in Error:', error);
+                showMessageBox(`Facebook sign-in failed: ${error.message}`);
+            }
+        }
+
+        // Switch between auth forms
+        window.showAuthForm = function(formId) {
+            document.getElementById('signup-form').classList.add('hidden');
+            document.getElementById('signin-form').classList.add('hidden');
+            document.getElementById(formId).classList.remove('hidden');
+        }
+
+        // Set up real-time listener for the cart
+        function setupCartListener() {
+            if (!userId) return;
+            if (cartUnsubscribe) { cartUnsubscribe(); }
+
+            const cartDocRef = doc(db, `artifacts/${appId}/public/data/carts`, userId);
+            cartUnsubscribe = onSnapshot(cartDocRef, (docSnap) => {
+                const cart = docSnap.exists() ? docSnap.data().items : [];
+                renderCart(cart);
+            }, (error) => {
+                console.error("Error listening to cart:", error);
+                renderCart([]);
+            });
+        }
+
+        // Set up real-time listener for orders
+        function setupOrdersListener() {
+            if (!userId) return;
+            if (ordersUnsubscribe) { ordersUnsubscribe(); }
+
+            const ordersCollectionRef = collection(db, `artifacts/${appId}/public/data/orders`);
+            ordersUnsubscribe = onSnapshot(ordersCollectionRef, (querySnapshot) => {
+                const orders = [];
+                querySnapshot.forEach((doc) => {
+                    orders.push({ id: doc.id, ...doc.data() });
+                });
+                renderOrders(orders);
+            }, (error) => {
+                console.error("Error listening to orders:", error);
+                renderOrders([]);
+            });
+        }
+        
+        // Set up real-time listener for reviews
+        function setupReviewsListener() {
+            if (reviewsUnsubscribe) { reviewsUnsubscribe(); }
+
+            const reviewsCollectionRef = collection(db, `artifacts/${appId}/public/data/reviews`);
+            reviewsUnsubscribe = onSnapshot(reviewsCollectionRef, (querySnapshot) => {
+                const reviews = [];
+                querySnapshot.forEach((doc) => {
+                    reviews.push(doc.data());
+                });
+                renderReviews(reviews);
+            }, (error) => {
+                console.error("Error listening to reviews:", error);
+                renderReviews([]);
+            });
+        }
+
+        // Render cart items dynamically
+        function renderCart(items) {
+            const cartItemsContainer = document.getElementById('cart-items');
+            const cartTotal = document.getElementById('cart-total');
+            cartItemsContainer.innerHTML = '';
+            let total = 0;
+
+            if (items && items.length > 0) {
+                items.forEach(item => {
+                    const itemElement = document.createElement('div');
+                    itemElement.className = 'flex items-center justify-between py-2 border-b border-gray-200';
+                    itemElement.innerHTML = `
+                        <div class="flex items-center">
+                            <span class="font-semibold">${item.name}</span>
+                            <span class="text-gray-500 ml-2">(${item.quantity})</span>
+                        </div>
+                        <div class="flex items-center space-x-2">
+                            <button onclick="updateCartItem('${item.id}', 'add')" class="text-emerald-500 hover:text-emerald-700 transition duration-300 transform hover:scale-110">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                                    <path fill-rule="evenodd" d="M10 5a1 1 0 011 1v3h3a1 1 0 110 2h-3v3a1 1 0 11-2 0v-3H6a1 1 0 110-2h3V6a1 1 0 011-1z" clip-rule="evenodd" />
+                                </svg>
+                            </button>
+                            <span class="font-bold text-emerald-700">$${(item.price * item.quantity).toFixed(2)}</span>
+                            <button onclick="updateCartItem('${item.id}', 'remove')" class="text-red-500 hover:text-red-700 transition duration-300 transform hover:scale-110">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                                    <path fill-rule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z" clip-rule="evenodd" />
+                                </svg>
+                            </button>
+                        </div>
+                    `;
+                    cartItemsContainer.appendChild(itemElement);
+                    total += item.price * item.quantity;
+                });
+            } else {
+                cartItemsContainer.innerHTML = '<p class="text-gray-500 text-center">Your cart is empty.</p>';
+            }
+
+            cartTotal.textContent = total.toFixed(2);
+        }
+
+        // Render orders dynamically
+        function renderOrders(orders) {
+            const ordersContainer = document.getElementById('orders-container');
+            const myOrdersContainer = document.getElementById('my-orders-container');
+            ordersContainer.innerHTML = '';
+            myOrdersContainer.innerHTML = '';
+
+            const myOrders = orders.filter(order => order.userId === userId);
+
+            // Render "My Orders" section
+            if (myOrders.length > 0) {
+                myOrders.forEach(order => {
+                    const orderEl = document.createElement('div');
+                    orderEl.className = 'bg-white p-4 rounded-lg shadow-md mb-4';
+                    orderEl.innerHTML = `
+                        <div class="flex justify-between items-center mb-2">
+                            <span class="font-bold text-lg">Order: ${order.trackingNumber}</span>
+                            <span class="px-3 py-1 text-sm font-semibold rounded-full ${order.status === 'Pending' ? 'bg-yellow-100 text-yellow-800' : (order.status === 'Shipped' ? 'bg-blue-100 text-blue-800' : 'bg-green-100 text-green-800')}">${order.status}</span>
+                        </div>
+                        <p class="text-sm text-gray-600 mb-2">Items: ${order.items.map(i => `${i.name} (${i.quantity})`).join(', ')}</p>
+                        <p class="text-sm font-bold text-right text-emerald-700">Total: $${order.total.toFixed(2)}</p>
+                        <p class="text-xs text-gray-500 mt-2">Paid via: ${order.paymentMethod}</p>
+                    `;
+                    myOrdersContainer.appendChild(orderEl);
+                });
+            } else {
+                myOrdersContainer.innerHTML = '<p class="text-gray-500 text-center">You have no orders yet.</p>';
+            }
+            
+            // Render "Manage Orders" section for the farm owner (everyone for this demo)
+            if (orders.length > 0) {
+                orders.forEach(order => {
+                    const orderEl = document.createElement('div');
+                    orderEl.className = 'bg-white p-4 rounded-lg shadow-md mb-4';
+                    orderEl.innerHTML = `
+                        <div class="flex justify-between items-center mb-2">
+                            <span class="font-bold text-lg">Order: ${order.trackingNumber}</span>
+                            <span class="text-sm text-gray-500">From User: ${order.userId.substring(0, 8)}...</span>
+                        </div>
+                        <p class="text-sm text-gray-600 mb-2">Items: ${order.items.map(i => `${i.name} (${i.quantity})`).join(', ')}</p>
+                        <p class="text-sm font-bold text-right text-emerald-700">Total: $${order.total.toFixed(2)}</p>
+                        <p class="text-xs text-gray-500 mt-2">Paid via: ${order.paymentMethod}</p>
+                        <div class="mt-4 flex flex-col sm:flex-row justify-between items-center">
+                            <select onchange="updateOrderStatus('${order.id}', this.value)" class="p-2 border rounded-md">
+                                <option value="Pending" ${order.status === 'Pending' ? 'selected' : ''}>Pending</option>
+                                <option value="Shipped" ${order.status === 'Shipped' ? 'selected' : ''}>Shipped</option>
+                                <option value="Delivered" ${order.status === 'Delivered' ? 'selected' : ''}>Delivered</option>
+                            </select>
+                            <button onclick="deleteOrder('${order.id}')" class="text-red-500 hover:text-red-700 mt-2 sm:mt-0">Delete Order</button>
+                        </div>
+                    `;
+                    ordersContainer.appendChild(orderEl);
+                });
+            } else {
+                ordersContainer.innerHTML = '<p class="text-gray-500 text-center">No new orders.</p>';
+            }
+        }
+        
+        // Render reviews dynamically
+        function renderReviews(allReviews) {
+            const products = ['Maize', 'Yams & Cassava', 'Coconuts & Bananas'];
+            products.forEach(productName => {
+                const container = document.getElementById(`reviews-container-${productName.replace(/\s/g, '-')}`);
+                if (!container) return;
+                
+                const productReviews ="Adding index.html"
